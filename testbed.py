@@ -43,15 +43,15 @@ class Devices:
 
     def __init__(self):
         self.lock = threading.Lock()
+        self.one_reset = threading.Lock()
         self.reset_state()
         self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, "fake-devices")
         self.client.on_connect = self.on_connect
         self.client.on_message = self.on_message
         self.flushed = threading.Event()
-        self.resets = 0
+        self.flushes = self.resets = 0
         self.client.connect("127.0.0.1")
-        self.thread = threading.Thread(target=self.client.loop_forever, daemon=True)
-        self.thread.start()
+        self.client.loop_start()  # paho keeps the order of messages only with its own thread
 
     def reset_state(self):
         self.states = {key: copy.deepcopy(device[3]) for key, device in DEVICES.items()}
@@ -60,7 +60,8 @@ class Devices:
 
     def on_connect(self, client, *_):
         client.subscribe([("testbed/+/set", 1), ("testbed/flush", 1), ("homeassistant/status", 1)])
-        self.announce()
+        with self.lock:
+            self.announce()
 
     def announce(self):
         for key, (component, name, area, _, extra) in DEVICES.items():
@@ -87,10 +88,12 @@ class Devices:
     def on_message(self, client, _, message):
         if message.topic == "homeassistant/status":
             if message.payload == b"online":
-                self.announce()
+                with self.lock:
+                    self.announce()
             return
         if message.topic == "testbed/flush":
-            self.flushed.set()
+            if message.payload == str(self.flushes).encode():
+                self.flushed.set()
             return
         key, payload = message.topic.split("/")[1], message.payload.decode(errors="replace")
         with self.lock:
@@ -110,19 +113,31 @@ class Devices:
     def reset(self):
         """Give each device its first state. Return when Home Assistant shows it.
 
-        Home Assistant answers a service call before the device has the command. A message that goes
-        the same way shows that no earlier command is still to come. The count of resets, sent after
-        the first states, shows that Home Assistant has read every report.
+        The count of resets, sent after the first states, shows that Home Assistant has read every report.
+        """
+        with self.one_reset:
+            self.flush()
+            with self.lock:
+                self.reset_state()
+                self.announce()
+                self.resets += 1
+                self.client.publish("testbed/resets", json.dumps({"resets": self.resets}), 1, True)
+            self.wait_for_count()
+
+    def flush(self):
+        """Return when the devices have every command that Home Assistant sent before.
+
+        Home Assistant answers a service call before the device has the command. This message goes the
+        same way, after them. Hold ``one_reset``.
         """
         self.flushed.clear()
-        call("/api/services/mqtt/publish", {"topic": "testbed/flush", "payload": "", "qos": 1}, TOKEN.read_text())
+        self.flushes += 1
+        call("/api/services/mqtt/publish", {"topic": "testbed/flush", "payload": str(self.flushes), "qos": 1},
+             TOKEN.read_text())
         if not self.flushed.wait(10):
             raise TimeoutError("the devices do not receive messages")
-        with self.lock:
-            self.reset_state()
-            self.announce()
-            self.resets += 1
-            self.client.publish("testbed/resets", json.dumps({"resets": self.resets}), 1, True)
+
+    def wait_for_count(self):
         end = time.monotonic() + 10
         while call(f"/api/states/{COUNTER}", token=TOKEN.read_text())["attributes"].get("resets") != self.resets:
             if time.monotonic() > end:
@@ -154,12 +169,12 @@ def call(path, body=None, token=None, method=None):
 
 def ready(devices):
     """True when Home Assistant runs and shows each device, and the devices listen."""
-    if not devices.thread.is_alive():
-        return False
     try:
         if call("/api/config", token=TOKEN.read_text())["state"] != "RUNNING":
             return False
         states = {s["entity_id"]: s["state"] for s in call("/api/states", token=TOKEN.read_text())}
+        with devices.one_reset:
+            devices.flush()
     except OSError:
         return False
     return all(states.get(f"{device[0]}.{key}", "unavailable") not in ("unavailable", "unknown")

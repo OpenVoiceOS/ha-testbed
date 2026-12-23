@@ -4,6 +4,7 @@ import os
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -95,7 +96,7 @@ def test_an_unknown_device_is_an_error():
         control("/devices/toaster", {"state": "ON"})
 
 
-def test_no_service_of_the_internet_is_set_up(token):
+def test_no_speech_or_radio_service_of_the_internet_is_set_up(token):
     entries = json.loads(http(f"{HA}/api/config/config_entries/entry", token=token))
     assert "mqtt" in [entry["domain"] for entry in entries]
     assert not {"google_translate", "radio_browser", "met"} & {entry["domain"] for entry in entries}
@@ -106,6 +107,14 @@ def test_nothing_of_one_test_reaches_the_next(token):
         call("light/turn_on", token, entity_id="light.kitchen_light")
         control("/reset", {})
         for _ in range(5):  # a late report would change the state after the reset
+            assert (state("light.kitchen_light", token), payloads()) == ("off", [])
+
+
+def test_resets_at_the_same_moment(token):
+    with ThreadPoolExecutor(4) as pool:
+        for _ in range(5):
+            call("light/turn_on", token, entity_id="light.kitchen_light")
+            list(pool.map(lambda _: control("/reset", {}), range(4)))
             assert (state("light.kitchen_light", token), payloads()) == ("off", [])
 
 
