@@ -35,6 +35,8 @@ DEVICES = {
     "front_door": ("binary_sensor", "Front Door", "Hall", {"state": "OFF"}, {"device_class": "door"}),
 }
 
+COUNTER = "sensor.outside_temperature"  # the entity that shows the count of resets
+
 
 class Devices:
     """Fake devices on the broker. A command changes the state, and the device reports it."""
@@ -45,8 +47,11 @@ class Devices:
         self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, "fake-devices")
         self.client.on_connect = self.on_connect
         self.client.on_message = self.on_message
+        self.flushed = threading.Event()
+        self.resets = 0
         self.client.connect("127.0.0.1")
-        self.client.loop_start()
+        self.thread = threading.Thread(target=self.client.loop_forever, daemon=True)
+        self.thread.start()
 
     def reset_state(self):
         self.states = {key: copy.deepcopy(device[3]) for key, device in DEVICES.items()}
@@ -54,7 +59,7 @@ class Devices:
         self.commands = []
 
     def on_connect(self, client, *_):
-        client.subscribe([("testbed/+/set", 1), ("homeassistant/status", 1)])
+        client.subscribe([("testbed/+/set", 1), ("testbed/flush", 1), ("homeassistant/status", 1)])
         self.announce()
 
     def announce(self):
@@ -64,6 +69,8 @@ class Devices:
                       "availability_topic": f"{base}/online", "state_topic": f"{base}/state",
                       "device": {"identifiers": [f"testbed_{key}"], "name": name, "suggested_area": area},
                       **extra}
+            if f"{component}.{key}" == COUNTER:
+                config["json_attributes_topic"] = "testbed/resets"
             if component == "light":
                 config |= {"schema": "json", "brightness": True, "command_topic": f"{base}/set"}
             else:
@@ -82,49 +89,78 @@ class Devices:
             if message.payload == b"online":
                 self.announce()
             return
-        key, payload = message.topic.split("/")[1], message.payload.decode()
+        if message.topic == "testbed/flush":
+            self.flushed.set()
+            return
+        key, payload = message.topic.split("/")[1], message.payload.decode(errors="replace")
         with self.lock:
-            self.commands.append({"device": key, "payload": payload, "time": time.time()})
-            if not self.online[key]:
+            if not self.online.get(key):  # also a device that does not exist
                 return
-            if DEVICES[key][0] == "light":
-                self.states[key] |= json.loads(payload)
-            else:
-                self.states[key]["state"] = {"OPEN": "open", "CLOSE": "closed"}.get(payload, payload)
-        self.report(key)
+            self.commands.append({"device": key, "payload": payload, "time": time.time()})
+            self.states[key] |= new_state(DEVICES[key][0], payload)
+            self.report(key)
 
     def change(self, key, new):
         """Change a device as a hand on its button does. ``online`` sets whether it answers."""
         with self.lock:
             self.online[key] = new.pop("online", self.online[key])
             self.states[key] |= new
-        self.report(key)
+            self.report(key)
 
     def reset(self):
+        """Give each device its first state. Return when Home Assistant shows it.
+
+        Home Assistant answers a service call before the device has the command. A message that goes
+        the same way shows that no earlier command is still to come. The count of resets, sent after
+        the first states, shows that Home Assistant has read every report.
+        """
+        self.flushed.clear()
+        call("/api/services/mqtt/publish", {"topic": "testbed/flush", "payload": "", "qos": 1}, TOKEN.read_text())
+        if not self.flushed.wait(10):
+            raise TimeoutError("the devices do not receive messages")
         with self.lock:
             self.reset_state()
-        self.announce()
+            self.announce()
+            self.resets += 1
+            self.client.publish("testbed/resets", json.dumps({"resets": self.resets}), 1, True)
+        end = time.monotonic() + 10
+        while call(f"/api/states/{COUNTER}", token=TOKEN.read_text())["attributes"].get("resets") != self.resets:
+            if time.monotonic() > end:
+                raise TimeoutError("Home Assistant does not show the first states")
+            time.sleep(0.01)
 
 
-def call(path, body=None, token=None):
+def new_state(component, payload):
+    """What a command changes. A payload that the device does not know changes nothing."""
+    if component == "light":
+        try:
+            return dict(json.loads(payload))
+        except (TypeError, ValueError):
+            return {}
+    states = {"cover": {"OPEN": "open", "CLOSE": "closed"}, "switch": {"ON": "ON", "OFF": "OFF"}}.get(component, {})
+    return {"state": states[payload]} if payload in states else {}
+
+
+def call(path, body=None, token=None, method=None):
     headers = {"Content-Type": "application/json"} | ({"Authorization": f"Bearer {token}"} if token else {})
     data = None if body is None else json.dumps(body).encode()
     try:
-        with urllib.request.urlopen(urllib.request.Request(HA + path, data, headers), timeout=30) as reply:
+        with urllib.request.urlopen(urllib.request.Request(HA + path, data, headers, method=method), timeout=30) as reply:
             return json.loads(reply.read() or b"null")
     except urllib.error.HTTPError as error:
         error.msg = f"{path}: {error.read().decode()}"
         raise
 
 
-def ready():
-    """True when Home Assistant runs and shows each device."""
+def ready(devices):
+    """True when Home Assistant runs and shows each device, and the devices listen."""
+    if not devices.thread.is_alive():
+        return False
     try:
-        token = TOKEN.read_text()
-        if call("/api/config", token=token)["state"] != "RUNNING":
+        if call("/api/config", token=TOKEN.read_text())["state"] != "RUNNING":
             return False
-        states = {s["entity_id"]: s["state"] for s in call("/api/states", token=token)}
-    except (OSError, urllib.error.URLError):
+        states = {s["entity_id"]: s["state"] for s in call("/api/states", token=TOKEN.read_text())}
+    except OSError:
         return False
     return all(states.get(f"{device[0]}.{key}", "unavailable") not in ("unavailable", "unknown")
                for key, device in DEVICES.items())
@@ -134,7 +170,7 @@ class Control(BaseHTTPRequestHandler):
     def do_GET(self):
         devices = self.server.devices
         if self.path == "/ready":
-            ok = ready()
+            ok = ready(devices)
             self.answer({"ready": ok}, 200 if ok else 503)
         elif self.path == "/token":
             self.answer({"token": TOKEN.read_text()})
@@ -149,7 +185,10 @@ class Control(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
         key = self.path.removeprefix("/devices/")
         if self.path == "/reset":
-            devices.reset()
+            try:
+                devices.reset()
+            except OSError as error:  # URLError and TimeoutError too
+                return self.answer({"error": str(error)}, 503)
         elif key in DEVICES:
             devices.change(key, body)
         else:
@@ -205,6 +244,10 @@ async def onboard():
         "broker": "127.0.0.1", "port": 1883,
         "other_settings": {"set_client_cert": False, "set_ca_cert": "off", "transport": "tcp"}}, token)
     assert done["type"] == "create_entry", done
+    # onboarding adds services of the internet, which a test must not use
+    for entry in call("/api/config/config_entries/entry", token=token):
+        if entry["domain"] in ("google_translate", "radio_browser", "met"):
+            call(f"/api/config/config_entries/entry/{entry['entry_id']}", token=token, method="DELETE")
     TOKEN.write_text(token)
 
 
@@ -212,7 +255,7 @@ def seed():
     broker, devices, server = start()
     wait(lambda: call("/api/onboarding"), "Home Assistant")
     asyncio.run(onboard())
-    wait(ready, "the devices")
+    wait(lambda: ready(devices), "the devices")
     time.sleep(12)  # Home Assistant writes its registries 10 seconds after a change
     server.terminate()
     server.wait(60)

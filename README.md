@@ -58,13 +58,29 @@ The container has no protection. Use it only on a computer that runs tests.
 
 | Request | Result |
 | :--- | :--- |
-| `GET /ready` | status 200 when Home Assistant runs and shows each device, else 503 |
+| `GET /ready` | status 200 when Home Assistant runs and shows each device, and the devices listen, else 503 |
 | `GET /token` | a token for the API of Home Assistant |
-| `GET /devices` | the states of the devices and each command that they received |
+| `GET /devices` | the states of the devices and each command that they received while they were online |
 | `POST /devices/<name>` | changes a device as a hand on its button does, for example `{"state": "ON"}`. `{"online": false}` takes it offline |
-| `POST /reset` | gives each device its first state and empties the list of commands |
+| `POST /reset` | gives each device its first state and empties the list of commands. It returns when Home Assistant shows the first states |
 
 The name of a device is the part of the entity after the dot.
+
+## Use it in a test
+
+In CI, call the shared workflow
+[home-assistant-e2e.yml](https://github.com/OpenVoiceOS/gh-automations/blob/dev/docs/workflow-reference.md#home-assistant-e2eyml).
+It starts the container and runs the tests of your repository.
+
+On your computer, start the container on the network of the host, then run the same tests:
+
+```bash
+docker run --rm -d --network host ghcr.io/openvoiceos/ha-testbed
+export TESTBED_HA=http://127.0.0.1:8123 TESTBED_CONTROL=http://127.0.0.1:8099
+pytest tests/home_assistant
+```
+
+A test sends `POST /reset` first, because all tests share the devices.
 
 ## Test
 

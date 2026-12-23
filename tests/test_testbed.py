@@ -36,9 +36,15 @@ def eventually(read, expected, seconds=5):
 @pytest.fixture
 def token():
     control("/reset", {})
-    token = control("/token")["token"]
-    eventually(lambda: state("binary_sensor.front_door", token), "off")
-    return token
+    return control("/token")["token"]
+
+
+def call(service, token, **data):
+    http(f"{HA}/api/services/{service}", data, token)
+
+
+def payloads():
+    return [(c["device"], c["payload"]) for c in control("/devices")["commands"]]
 
 
 @pytest.mark.parametrize("entity_id, area, value", [
@@ -51,7 +57,7 @@ def token():
     ("binary_sensor.front_door", "Hall", "off"),
 ])
 def test_home_assistant_has_each_device_in_its_area(token, entity_id, area, value):
-    eventually(lambda: state(entity_id, token), value)
+    assert state(entity_id, token) == value
     template = {"template": "{{ area_name('" + entity_id + "') }}"}
     assert http(f"{HA}/api/template", template, token) == area
 
@@ -62,8 +68,8 @@ def test_home_assistant_has_each_device_in_its_area(token, entity_id, area, valu
     ("cover/open_cover", "blinds", "OPEN", "open"),
 ])
 def test_a_command_reaches_the_device(token, service, device, payload, after):
-    http(f"{HA}/api/services/{service}", {"entity_id": f"{service.split('/')[0]}.{device}"}, token)
-    eventually(lambda: [(c["device"], c["payload"]) for c in control("/devices")["commands"]], [(device, payload)])
+    call(service, token, entity_id=f"{service.split('/')[0]}.{device}")
+    eventually(payloads, [(device, payload)])
     assert control("/devices")["states"][device]["state"] == after
 
 
@@ -87,3 +93,33 @@ def test_a_wrong_token_is_refused():
 def test_an_unknown_device_is_an_error():
     with pytest.raises(urllib.error.HTTPError, match="404"):
         control("/devices/toaster", {"state": "ON"})
+
+
+def test_no_service_of_the_internet_is_set_up(token):
+    entries = json.loads(http(f"{HA}/api/config/config_entries/entry", token=token))
+    assert "mqtt" in [entry["domain"] for entry in entries]
+    assert not {"google_translate", "radio_browser", "met"} & {entry["domain"] for entry in entries}
+
+
+def test_nothing_of_one_test_reaches_the_next(token):
+    for _ in range(30):
+        call("light/turn_on", token, entity_id="light.kitchen_light")
+        control("/reset", {})
+        for _ in range(5):  # a late report would change the state after the reset
+            assert (state("light.kitchen_light", token), payloads()) == ("off", [])
+
+
+def test_a_message_that_no_device_knows_changes_nothing(token):
+    before = control("/devices")["states"]
+    for topic in ("testbed/toaster/set", "testbed/bed_light/set", "testbed/heater/set"):
+        call("mqtt/publish", token, topic=topic, payload="nonsense")
+    call("cover/stop_cover", token, entity_id="cover.blinds")
+    eventually(payloads, [("bed_light", "nonsense"), ("heater", "nonsense"), ("blinds", "STOP")])
+    assert control("/devices")["states"] == before
+
+
+def test_an_offline_device_receives_nothing(token):
+    control("/devices/heater", {"online": False})
+    call("mqtt/publish", token, topic="testbed/heater/set", payload="ON")
+    call("light/turn_on", token, entity_id="light.bed_light")
+    eventually(payloads, [("bed_light", '{"state":"ON"}')])

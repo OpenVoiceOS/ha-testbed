@@ -31,7 +31,7 @@ jobs:
       - name: Build, start and test
         run: ENGINE=docker scripts/test.sh
       - name: Publish
-        if: ${{ github.event_name != 'pull_request' }}
+        if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/dev' }}
         env:
           TOKEN: ${{ github.token }}
         run: |
