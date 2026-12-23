@@ -1,0 +1,44 @@
+name: Image
+# Test the image on each pull request. Publish it after a merge, and each week for a new Home Assistant.
+on:
+  pull_request:
+    branches: [dev]
+  push:
+    branches: [dev]
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/openvoiceos/ha-testbed
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install pytest
+      - name: Build, start and test
+        run: ENGINE=docker scripts/test.sh
+      - name: Publish
+        if: ${{ github.event_name != 'pull_request' }}
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          version=$(docker run --rm --entrypoint python3 ha-testbed -c "from homeassistant.const import __version__; print(__version__)")
+          echo "$TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          for tag in "$version" latest; do
+            docker tag ha-testbed "$IMAGE:$tag"
+            docker push -q "$IMAGE:$tag"
+          done
+          echo "Published \`$IMAGE:$version\`" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,12 @@
+homeassistant:
+  name: Testbed
+  country: PT
+  language: en
+  unit_system: metric
+  time_zone: UTC
+api:
+assist_pipeline:
+config:
+conversation:
+frontend:
+http:
