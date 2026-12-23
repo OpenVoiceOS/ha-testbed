@@ -64,6 +64,9 @@ The container has no protection. Use it only on a computer that runs tests.
 | `POST /devices/<name>` | changes a device as a hand on its button does, for example `{"state": "ON"}`. `{"online": false}` takes it offline |
 | `POST /reset` | gives each device its first state and empties the list of commands. It returns when Home Assistant shows the first states |
 
+`GET /ready` sends a message to `testbed/flush` through Home Assistant, and the healthcheck asks it every 2 seconds.
+A test that listens to all service calls or to `testbed/#` sees these messages.
+
 The name of a device is the part of the entity after the dot.
 
 ## Use it in a test

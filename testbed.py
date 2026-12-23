@@ -124,17 +124,17 @@ class Devices:
                 self.client.publish("testbed/resets", json.dumps({"resets": self.resets}), 1, True)
             self.wait_for_count()
 
-    def flush(self):
+    def flush(self, seconds=10):
         """Return when the devices have every command that Home Assistant sent before.
 
         Home Assistant answers a service call before the device has the command. This message goes the
         same way, after them. Hold ``one_reset``.
         """
+        self.flushes += 1  # first, so that a late answer to an earlier flush does not count
         self.flushed.clear()
-        self.flushes += 1
         call("/api/services/mqtt/publish", {"topic": "testbed/flush", "payload": str(self.flushes), "qos": 1},
              TOKEN.read_text())
-        if not self.flushed.wait(10):
+        if not self.flushed.wait(seconds):
             raise TimeoutError("the devices do not receive messages")
 
     def wait_for_count(self):
@@ -174,7 +174,7 @@ def ready(devices):
             return False
         states = {s["entity_id"]: s["state"] for s in call("/api/states", token=TOKEN.read_text())}
         with devices.one_reset:
-            devices.flush()
+            devices.flush(2)
     except OSError:
         return False
     return all(states.get(f"{device[0]}.{key}", "unavailable") not in ("unavailable", "unknown")
